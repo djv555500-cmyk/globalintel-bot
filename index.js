@@ -15,6 +15,35 @@ const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
 const PORT           = process.env.PORT || 3000;
 const TG             = `https://api.telegram.org/bot${BOT_TOKEN}`;
 
+// ─── ЕКОНОМНИЙ РЕЖИМ ──────────────────────────────────────────────────────
+// Команди які ПОТРЕБУЮТЬ веб-пошуку (дорожчі)
+const NEEDS_SEARCH = ['menu_search','menu_trend','menu_comp','menu_wholesale','menu_news','menu_report','menu_jobs','menu_events','menu_alt'];
+const SEARCH_COMMANDS = ['/search','/trend','/comp','/news','/report','/wholesale','/alt'];
+
+// Токени: економний режим для простих запитів, більше для складних
+const TOKENS_SIMPLE  = 800;   // звичайна відповідь
+const TOKENS_NORMAL  = 1500;  // аналіз
+const TOKENS_FULL    = 3000;  // звіт з пошуком
+
+// Кеш відповідей (економить гроші на повторних запитах)
+const cache = new Map();
+const CACHE_TTL = 30 * 60 * 1000; // 30 хвилин
+
+function getCached(key) {
+  const item = cache.get(key);
+  if (!item) return null;
+  if (Date.now() - item.time > CACHE_TTL) { cache.delete(key); return null; }
+  return item.value;
+}
+function setCache(key, value) {
+  cache.set(key, { value, time: Date.now() });
+  // Очищаємо старий кеш якщо більше 50 записів
+  if (cache.size > 50) {
+    const oldest = [...cache.entries()].sort((a,b) => a[1].time - b[1].time)[0];
+    cache.delete(oldest[0]);
+  }
+}
+
 // ─── RATE LIMITING ─────────────────────────────────────────────────────────
 const rateLimits = new Map();
 function checkRate(userId) {
@@ -23,10 +52,9 @@ function checkRate(userId) {
   if (now > d.reset) { d.count = 0; d.reset = now + 60000; }
   d.count++;
   rateLimits.set(key, d);
-  return d.count <= 15;
+  return d.count <= 10; // Знижено з 15 до 10
 }
 
-// ─── SECURITY ──────────────────────────────────────────────────────────────
 function isAllowed(userId) {
   if (!ALLOWED_IDS.length) return true;
   return ALLOWED_IDS.includes(String(userId));
@@ -46,7 +74,6 @@ async function send(chatId, text, extra = {}) {
       if (chunks.length > 1) await sleep(300);
     }
   } catch (e) {
-    // Retry without markdown if parse error
     try { await axios.post(`${TG}/sendMessage`, { chat_id: chatId, text: text.slice(0, 4000) }); } catch {}
   }
 }
@@ -55,20 +82,24 @@ async function typing(chatId) {
   try { await axios.post(`${TG}/sendChatAction`, { chat_id: chatId, action: 'typing' }); } catch {}
 }
 
-async function sendMenu(chatId, lang = 'uk') {
+async function sendMenu(chatId) {
   const kb = {
     inline_keyboard: [
       [{ text: '🔍 Пошук товарів', callback_data: 'menu_search' }, { text: '📈 Тренди', callback_data: 'menu_trend' }],
       [{ text: '🏆 Конкуренти UK', callback_data: 'menu_comp' }, { text: '🏭 Опт постачальники', callback_data: 'menu_wholesale' }],
       [{ text: '💰 Розрахунок маржі', callback_data: 'menu_profit' }, { text: '📰 Новини ринку', callback_data: 'menu_news' }],
       [{ text: '📊 Тижневий звіт', callback_data: 'menu_report' }, { text: '💼 Вакансії UK+UA', callback_data: 'menu_jobs' }],
-      [{ text: '⭐ Виставки та події', callback_data: 'menu_events' }, { text: '🔄 Альтернативи', callback_data: 'menu_alt' }]
+      [{ text: '⭐ Виставки та події', callback_data: 'menu_events' }, { text: '🔄 Альтернативи', callback_data: 'menu_alt' }],
+      [{ text: '💡 /budget — баланс запитів', callback_data: 'menu_budget' }]
     ]
   };
-  const text = lang === 'uk'
-    ? `🤖 *GlobalIntel Agent* — готовий до роботи!\n\nОбери дію або просто напиши своє завдання текстом.\nТакож можна надіслати 🎤 *голосове повідомлення* українською або англійською.`
-    : `🤖 *GlobalIntel Agent* — ready!\n\nPick an action or just type your task.\nYou can also send a 🎤 *voice message* in Ukrainian or English.`;
-  await send(chatId, text, { reply_markup: kb });
+  await send(chatId,
+    `🤖 *GlobalIntel Agent v2.0*\n\n` +
+    `Обери дію або напиши завдання текстом.\n` +
+    `🎤 Голосові повідомлення підтримуються (UA+EN)\n\n` +
+    `💡 _Економний режим активний — витрати мінімальні_`,
+    { reply_markup: kb }
+  );
 }
 
 async function downloadFile(fileId) {
@@ -81,7 +112,7 @@ async function downloadFile(fileId) {
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
-// ─── VOICE TRANSCRIPTION ───────────────────────────────────────────────────
+// ─── ГОЛОС ─────────────────────────────────────────────────────────────────
 async function transcribe(buffer, ext) {
   if (!OPENAI_API_KEY) throw new Error('OPENAI_API_KEY не встановлено');
   const form = new FormData();
@@ -93,47 +124,58 @@ async function transcribe(buffer, ext) {
   return res.data.text;
 }
 
-// ─── CLAUDE AGENT ──────────────────────────────────────────────────────────
-const SYSTEM = `Ти потужний AI-агент для бізнес-аналітики та дослідження ринку.
-
-Твої спеціалізації:
-🛒 E-commerce: топ товари UK/Global, аналіз Amazon/eBay/Etsy/Vinted
-📈 Тренди: Google Trends, Product Hunt, Reddit, нові ніші
-🏆 Конкуренти: аналіз гравців ринку UK, їх стратегії та слабкі місця
-🏭 Постачання: Alibaba, Made-in-China, UK wholesale, MOQ, ціни
-💰 Фінанси: маржа, ROI, Amazon/eBay fees, ризики, беззбитковість
-📰 Новини: ринкові події, регуляції, можливості
-💼 Вакансії: Indeed UK, LinkedIn, Djinni, Upwork, Fiverr
-🎪 Виставки: Trade shows UK/EU, галузеві події
-🔄 Альтернативи: схожі товари/ніші з кращим потенціалом
-
-Формат відповідей:
-- Структуровані звіти з розділами та emoji
-- Конкретні цифри, відсотки, посилання
-- Таблиці де доречно
-- Висновки та рекомендації в кінці
-- Мова: відповідай тією ж мовою якою питають (UA або EN)`;
+// ─── CLAUDE AGENT (ЕКОНОМНИЙ) ─────────────────────────────────────────────
+const SYSTEM = `Ти AI-агент для бізнес-аналітики. Відповідай стисло і по суті.
+Спеціалізації: e-commerce UK/Global, тренди, конкуренти, постачальники, маржа, вакансії.
+Формат: структуровані відповіді з emoji, конкретні цифри, висновки в кінці.
+Мова: та сама що у запитанні (UA або EN).
+ВАЖЛИВО: будь стислим — максимум 3-4 розділи, без зайвої води.`;
 
 const histories = new Map();
 function getHistory(uid) { return histories.get(String(uid)) || []; }
 function addHistory(uid, role, content) {
   const key = String(uid), h = histories.get(key) || [];
   h.push({ role, content });
-  if (h.length > 24) h.splice(0, h.length - 24);
+  if (h.length > 16) h.splice(0, h.length - 16); // Знижено з 24 до 16
   histories.set(key, h);
 }
 
-async function agent(userId, prompt) {
+// Лічильник запитів для статистики
+const requestStats = new Map();
+function trackRequest(uid, tokens) {
+  const key = String(uid);
+  const s = requestStats.get(key) || { count: 0, tokens: 0 };
+  s.count++; s.tokens += tokens;
+  requestStats.set(key, s);
+}
+
+async function agent(userId, prompt, useSearch = false, maxTokens = TOKENS_NORMAL) {
+  // Перевірка кешу для дорогих запитів без персонального контексту
+  const cacheKey = prompt.slice(0, 100);
+  if (useSearch) {
+    const cached = getCached(cacheKey);
+    if (cached) {
+      console.log('Cache hit:', cacheKey.slice(0, 40));
+      return cached + '\n\n_⚡ З кешу (економія коштів)_';
+    }
+  }
+
   const history = getHistory(userId);
   addHistory(userId, 'user', prompt);
 
-  const res = await axios.post('https://api.anthropic.com/v1/messages', {
+  const body = {
     model: 'claude-sonnet-4-20250514',
-    max_tokens: 4096,
+    max_tokens: maxTokens,
     system: SYSTEM,
-    tools: [{ type: 'web_search_20250305', name: 'web_search' }],
     messages: [...history.slice(0, -1), { role: 'user', content: prompt }]
-  }, {
+  };
+
+  // Веб-пошук тільки для потрібних команд
+  if (useSearch) {
+    body.tools = [{ type: 'web_search_20250305', name: 'web_search' }];
+  }
+
+  const res = await axios.post('https://api.anthropic.com/v1/messages', body, {
     headers: {
       'x-api-key': CLAUDE_API_KEY,
       'anthropic-version': '2023-06-01',
@@ -142,32 +184,38 @@ async function agent(userId, prompt) {
   });
 
   const text = res.data.content.filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
+  const tokensUsed = res.data.usage?.input_tokens + res.data.usage?.output_tokens || 0;
+  trackRequest(userId, tokensUsed);
+  console.log(`Tokens used: ${tokensUsed} | Search: ${useSearch} | User: ${userId}`);
+
   addHistory(userId, 'assistant', text);
+
+  // Кешуємо результати пошуку
+  if (useSearch && text) setCache(cacheKey, text);
+
   return text || 'Не вдалося отримати відповідь.';
 }
 
-// ─── MENU PROMPTS ──────────────────────────────────────────────────────────
+// ─── MENU PROMPTS (стисліші для економії) ─────────────────────────────────
 const MENU_PROMPTS = {
-  menu_search:    'Знайди топ 10 товарів для продажу в UK прямо зараз. Включи: назву, середню ціну продажу, маржу, конкурентність, де продавати (Amazon/eBay/Etsy). Відсортуй за потенціалом прибутку.',
-  menu_trend:     'Проаналізуй топ тренди в e-commerce UK та Global зараз. Включи: ніші що ростуть, відсоток зростання, приклади товарів, прогноз на 3-6 місяців.',
-  menu_comp:      'Зроби аналіз конкурентного середовища на ринку e-commerce UK. Топ гравці, їх стратегії, ціноутворення, слабкі місця де можна зайти.',
-  menu_wholesale: 'Знайди найкращих оптових постачальників для реселлінгу в UK. Alibaba, UK wholesale, MOQ, ціни, надійність, умови доставки.',
-  menu_profit:    'Поясни як розрахувати маржу та ROI для продажу на Amazon UK та eBay. Включи всі комісії, витрати на доставку, митницю, та формули розрахунку.',
-  menu_news:      'Дай огляд найважливіших новин ринку e-commerce та бізнесу UK за останній тиждень. Вплив на малий бізнес та можливості.',
-  menu_report:    'Створи детальний тижневий бізнес-звіт: топ тренди, найприбутковіші ніші, нові можливості в UK та Global, ключові новини, рекомендації дій на наступний тиждень.',
-  menu_jobs:      'Знайди актуальні вакансії та фріланс-можливості: ремоут робота UK, IT вакансії UA, фріланс на Upwork/Fiverr. Включи зарплати та вимоги.',
-  menu_events:    'Знайди найближчі торгові виставки та бізнес-події в UK та EU. Назва, дата, місце, тематика, як це може бути корисно для e-commerce.',
-  menu_alt:       'Запропонуй 10 альтернативних ніш для e-commerce в UK з низькою конкуренцією та хорошою маржею. Чому ці ніші перспективні зараз?'
+  menu_search:    'Топ 7 товарів для продажу в UK зараз. Для кожного: назва, ціна продажу, маржа %, де продавати. Відсортуй за прибутком.',
+  menu_trend:     'Топ 5 трендів e-commerce UK зараз. Для кожного: ніша, % зростання, приклад товару, потенціал.',
+  menu_comp:      'Аналіз конкурентів e-commerce UK. Топ 5 гравців, їх слабкі місця, де можна зайти.',
+  menu_wholesale: 'Топ 5 оптових постачальників для UK реселлінгу. MOQ, ціни, умови, надійність.',
+  menu_profit:    'Як розрахувати маржу для Amazon UK та eBay. Формули, всі комісії, приклад розрахунку.',
+  menu_news:      'Топ 5 новин ринку e-commerce UK за останній тиждень. Коротко вплив на малий бізнес.',
+  menu_report:    'Тижневий звіт: 3 топ тренди UK, 3 можливості, 2 ризики, 1 рекомендація на тиждень.',
+  menu_jobs:      'Топ 5 вакансій/фрілансу: ремоут UK + IT UA + Upwork. Зарплати та вимоги.',
+  menu_events:    'Найближчі 5 торгових виставок UK/EU. Назва, дата, тематика, корисність для e-commerce.',
+  menu_alt:       'Топ 7 альтернативних ніш e-commerce UK з низькою конкуренцією та хорошою маржею.'
 };
 
-// ─── SUBSCRIPTIONS & FAVORITES ─────────────────────────────────────────────
+// ─── ПІДПИСКИ ТА ОБРАНЕ ────────────────────────────────────────────────────
 const subscriptions = new Map();
 const favorites = new Map();
-
 function getSubs(uid) { return subscriptions.get(String(uid)) || []; }
 function getFavs(uid) { return favorites.get(String(uid)) || []; }
 
-// Daily auto-report (runs at 9:00 UTC)
 function scheduleDailyReports() {
   setInterval(async () => {
     const now = new Date();
@@ -175,8 +223,8 @@ function scheduleDailyReports() {
       for (const [uid, subs] of subscriptions.entries()) {
         if (!subs.length) continue;
         try {
-          const prompt = `Створи короткий ранковий звіт по темах: ${subs.join(', ')}. Топ 3 новини, 2 можливості, 1 дія на сьогодні.`;
-          const reply = await agent(uid, prompt);
+          const prompt = `Короткий ранковий звіт по темах: ${subs.join(', ')}. Топ 3 новини, 1 можливість, 1 дія.`;
+          const reply = await agent(uid, prompt, true, TOKENS_SIMPLE);
           await send(uid, `☀️ *Ранковий звіт*\n\n${reply}`);
         } catch (e) { console.error('Daily report error:', e.message); }
       }
@@ -184,27 +232,39 @@ function scheduleDailyReports() {
   }, 60000);
 }
 
-// ─── MAIN MESSAGE HANDLER ──────────────────────────────────────────────────
+// ─── ГОЛОВНИЙ ОБРОБНИК ─────────────────────────────────────────────────────
 async function handle(chatId, userId, text) {
   if (!isAllowed(userId)) { await send(chatId, '⛔ Доступ заборонено.'); return; }
   if (!checkRate(userId)) { await send(chatId, '⏳ Забагато запитів. Зачекай хвилину.'); return; }
 
   const lower = text.trim().toLowerCase();
 
-  // Commands
-  if (lower === '/start')  { await sendMenu(chatId); return; }
-  if (lower === '/help')   { await sendMenu(chatId); return; }
-  if (lower === '/menu')   { await sendMenu(chatId); return; }
+  if (lower === '/start' || lower === '/help' || lower === '/menu') {
+    await sendMenu(chatId); return;
+  }
 
   if (lower === '/clear') {
     histories.delete(String(userId));
-    await send(chatId, '🗑 Історію очищено. Починаємо з чистого листа!');
+    await send(chatId, '🗑 Історію очищено!'); return;
+  }
+
+  // Статистика використання
+  if (lower === '/budget' || lower === '/stats') {
+    const s = requestStats.get(String(userId)) || { count: 0, tokens: 0 };
+    const cost = (s.tokens * 0.000003).toFixed(4);
+    await send(chatId,
+      `📊 *Статистика використання:*\n\n` +
+      `• Запитів: ${s.count}\n` +
+      `• Токенів використано: ${s.tokens.toLocaleString()}\n` +
+      `• Приблизна вартість: ~$${cost}\n\n` +
+      `💡 _Кеш активний — повторні запити безплатні 30 хв_`
+    );
     return;
   }
 
   if (lower === '/favorites' || lower === '/saved') {
     const favs = getFavs(userId);
-    if (!favs.length) { await send(chatId, '⭐ Збережених результатів немає.\n\nДодай командою: `/save [текст]`'); return; }
+    if (!favs.length) { await send(chatId, '⭐ Збережених немає.\n\nДодай: `/save [текст]`'); return; }
     await send(chatId, `⭐ *Збережене (${favs.length}):*\n\n` + favs.map((f,i) => `${i+1}. ${f.slice(0,100)}`).join('\n\n'));
     return;
   }
@@ -215,46 +275,60 @@ async function handle(chatId, userId, text) {
     const favs = getFavs(userId);
     favs.push(content);
     favorites.set(String(userId), favs);
-    await send(chatId, '⭐ Збережено! Переглянути: /favorites');
+    await send(chatId, '⭐ Збережено! /favorites');
     return;
   }
 
   if (lower.startsWith('/subscribe ')) {
     const topic = text.slice(11).trim();
-    if (!topic) return;
     const subs = getSubs(userId);
     if (!subs.includes(topic)) subs.push(topic);
     subscriptions.set(String(userId), subs);
-    await send(chatId, `✅ Підписано на тему: *${topic}*\nЩодня о 9:00 отримуватимеш звіт.\n\nВсі підписки: ${subs.join(', ')}`);
+    await send(chatId, `✅ Підписано: *${topic}*\nЗвіт щодня о 9:00`);
     return;
   }
 
   if (lower === '/subscriptions') {
     const subs = getSubs(userId);
-    if (!subs.length) { await send(chatId, 'Підписок немає.\n\nДодай: `/subscribe [тема]`\nНаприклад: `/subscribe iPhone accessories UK`'); return; }
-    await send(chatId, `📋 *Твої підписки:*\n${subs.map((s,i)=>`${i+1}. ${s}`).join('\n')}`);
+    if (!subs.length) { await send(chatId, 'Підписок немає.\n`/subscribe [тема]`'); return; }
+    await send(chatId, `📋 *Підписки:*\n${subs.map((s,i)=>`${i+1}. ${s}`).join('\n')}`);
     return;
   }
 
-  // Build smart prompt for slash commands
+  // Визначаємо чи потрібен пошук і скільки токенів
   let prompt = text;
-  if (lower.startsWith('/search '))     prompt = `Знайди та проаналізуй: "${text.slice(8)}". Включи ціни, рейтинги, потенціал заробітку, де продавати.`;
-  if (lower.startsWith('/trend '))      prompt = `Аналіз трендів для ніші: "${text.slice(7)}". Google Trends, топ продукти, прогноз зростання.`;
-  if (lower.startsWith('/comp '))       prompt = `Аналіз конкурентів для: "${text.slice(6)}" на ринку UK. Топ гравці, ціни, стратегії, можливості.`;
-  if (lower.startsWith('/wholesale '))  prompt = `Оптові постачальники для: "${text.slice(11)}". Alibaba, UK wholesale, MOQ, ціни, надійність.`;
-  if (lower.startsWith('/profit '))     prompt = `Фінансовий аналіз для: "${text.slice(8)}". Маржа, ROI, витрати, ризики, поріг беззбитковості.`;
-  if (lower.startsWith('/news '))       prompt = `Останні новини та аналіз для: "${text.slice(6)}". Ключові події, вплив на бізнес, можливості.`;
-  if (lower === '/report')              prompt = `Створи детальний тижневий бізнес-звіт: топ тренди UK, найприбутковіші ніші, нові можливості, ключові новини, рекомендації на тиждень.`;
-  if (lower.startsWith('/alt '))        prompt = `Знайди альтернативні товари/ніші до: "${text.slice(5)}". Менша конкуренція, краща маржа, реальний попит.`;
+  let useSearch = false;
+  let maxTokens = TOKENS_SIMPLE;
+
+  const needsSearchCmd = SEARCH_COMMANDS.some(cmd => lower.startsWith(cmd));
+
+  if (lower.startsWith('/search '))    { prompt = `Топ товари/результати для: "${text.slice(8)}". Назви, ціни, маржа, де продавати.`; useSearch = true; maxTokens = TOKENS_NORMAL; }
+  else if (lower.startsWith('/trend '))     { prompt = `Тренди для ніші: "${text.slice(7)}". % зростання, топ продукти, прогноз.`; useSearch = true; maxTokens = TOKENS_NORMAL; }
+  else if (lower.startsWith('/comp '))      { prompt = `Конкуренти для "${text.slice(6)}" в UK. Топ гравці, ціни, слабкі місця.`; useSearch = true; maxTokens = TOKENS_NORMAL; }
+  else if (lower.startsWith('/wholesale ')) { prompt = `Оптові постачальники для "${text.slice(11)}". MOQ, ціни, надійність.`; useSearch = true; maxTokens = TOKENS_NORMAL; }
+  else if (lower.startsWith('/profit '))   { prompt = `Фінансовий аналіз: "${text.slice(8)}". Маржа, ROI, витрати, ризики.`; useSearch = false; maxTokens = TOKENS_NORMAL; }
+  else if (lower.startsWith('/news '))      { prompt = `Новини для "${text.slice(6)}". Топ 5 подій, вплив на бізнес.`; useSearch = true; maxTokens = TOKENS_NORMAL; }
+  else if (lower === '/report')             { prompt = `Тижневий звіт: 3 тренди UK, 3 можливості, 2 ризики, рекомендації.`; useSearch = true; maxTokens = TOKENS_FULL; }
+  else if (lower.startsWith('/alt '))       { prompt = `Альтернативні ніші до "${text.slice(5)}". Менша конкуренція, краща маржа.`; useSearch = true; maxTokens = TOKENS_NORMAL; }
+  else {
+    // Звичайне повідомлення — без пошуку якщо не схоже на запит даних
+    const dataKeywords = ['знайди','пошук','тренд','ціна','продаж','конкурент','постач','вакансі','новини','виставка','ринок','amazon','ebay','uk','украін'];
+    useSearch = dataKeywords.some(kw => lower.includes(kw));
+    maxTokens = useSearch ? TOKENS_NORMAL : TOKENS_SIMPLE;
+  }
 
   await typing(chatId);
 
   try {
-    const reply = await agent(userId, prompt);
+    const reply = await agent(userId, prompt, useSearch, maxTokens);
     await send(chatId, reply);
   } catch (e) {
     console.error('Agent error:', e.response?.data || e.message);
-    await send(chatId, `❌ Помилка: ${e.message}\n\nСпробуй ще раз або /clear`);
+    if (e.response?.status === 429) {
+      await send(chatId, '⏳ Ліміт Claude API. Зачекай 1 хвилину і спробуй знову.\n\nАбо поповни баланс: console.anthropic.com/billing');
+    } else {
+      await send(chatId, `❌ Помилка: ${e.message}\n\nСпробуй /clear і знову.`);
+    }
   }
 }
 
@@ -268,19 +342,31 @@ app.post('/webhook', async (req, res) => {
   const msg = update.message || update.edited_message;
   const cb  = update.callback_query;
 
-  // Handle inline button press
   if (cb) {
-    const chatId  = cb.message.chat.id;
-    const userId  = cb.from.id;
-    const data    = cb.data;
+    const chatId = cb.message.chat.id;
+    const userId = cb.from.id;
+    const data   = cb.data;
     await axios.post(`${TG}/answerCallbackQuery`, { callback_query_id: cb.id }).catch(()=>{});
+
+    if (data === 'menu_budget') {
+      const s = requestStats.get(String(userId)) || { count: 0, tokens: 0 };
+      const cost = (s.tokens * 0.000003).toFixed(4);
+      await send(chatId, `📊 *Використання:*\n• Запитів: ${s.count}\n• Токенів: ${s.tokens.toLocaleString()}\n• ~$${cost}`);
+      return;
+    }
+
     if (MENU_PROMPTS[data]) {
-      if (!isAllowed(userId)) return;
+      if (!isAllowed(userId) || !checkRate(userId)) return;
       await typing(chatId);
       try {
-        const reply = await agent(userId, MENU_PROMPTS[data]);
+        const useSearch = NEEDS_SEARCH.includes(data);
+        const maxTokens = data === 'menu_report' ? TOKENS_FULL : TOKENS_NORMAL;
+        const reply = await agent(userId, MENU_PROMPTS[data], useSearch, maxTokens);
         await send(chatId, reply);
-      } catch(e) { await send(chatId, `❌ ${e.message}`); }
+      } catch(e) {
+        if (e.response?.status === 429) await send(chatId, '⏳ Ліміт API. Зачекай хвилину.');
+        else await send(chatId, `❌ ${e.message}`);
+      }
     }
     return;
   }
@@ -290,10 +376,9 @@ app.post('/webhook', async (req, res) => {
   const userId = msg.from?.id;
 
   try {
-    // Voice / audio
     if (msg.voice || msg.audio) {
-      if (!OPENAI_API_KEY) { await send(chatId, '⚠️ Голосові повідомлення потребують OPENAI_API_KEY.'); return; }
-      await send(chatId, '🎤 Розпізнаю аудіо...');
+      if (!OPENAI_API_KEY) { await send(chatId, '⚠️ Голос потребує OPENAI_API_KEY.'); return; }
+      await send(chatId, '🎤 Розпізнаю...');
       const fileId = (msg.voice || msg.audio).file_id;
       const { buffer, ext } = await downloadFile(fileId);
       const transcribed = await transcribe(buffer, ext);
@@ -301,16 +386,14 @@ app.post('/webhook', async (req, res) => {
       await handle(chatId, userId, transcribed);
       return;
     }
-
     if (msg.text) await handle(chatId, userId, msg.text);
-
   } catch (e) {
     console.error('Webhook error:', e);
-    await send(chatId, '❌ Внутрішня помилка. Спробуй /clear і знову.');
+    await send(chatId, '❌ Внутрішня помилка. Спробуй /clear');
   }
 });
 
-// ─── MAKE.COM INGEST ENDPOINT ──────────────────────────────────────────────
+// ─── MAKE.COM INGEST ───────────────────────────────────────────────────────
 app.post('/ingest', async (req, res) => {
   const auth = req.headers['authorization'];
   if (auth !== `Bearer ${WEBHOOK_SECRET}`) return res.status(401).json({ error: 'Unauthorized' });
@@ -322,10 +405,10 @@ app.post('/ingest', async (req, res) => {
 });
 
 // ─── HEALTH ────────────────────────────────────────────────────────────────
-app.get('/', (req, res) => res.json({ status: 'ok', agent: 'GlobalIntel', version: '2.0' }));
+app.get('/', (req, res) => res.json({ status: 'ok', agent: 'GlobalIntel', version: '2.1-eco' }));
 
 // ─── START ─────────────────────────────────────────────────────────────────
 app.listen(PORT, () => {
-  console.log(`GlobalIntel Agent v2.0 running on port ${PORT}`);
+  console.log(`GlobalIntel Agent v2.1 ECO running on port ${PORT}`);
   scheduleDailyReports();
 });
